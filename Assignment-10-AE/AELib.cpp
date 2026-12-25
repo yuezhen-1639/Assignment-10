@@ -27,6 +27,7 @@ void AbstractExecution::updateStateOnCopy(const CopyStmt *copy)
     auto lhs = copy->getLHSVarID();
     auto rhs = copy->getRHSVarID();
     // TODO: your code starts from here
+    as[lhs] = as[rhs];
 }
 
 
@@ -37,6 +38,14 @@ void AbstractExecution::updateStateOnStore(const StoreStmt *store)
     auto lhs = store->getLHSVarID();
     auto rhs = store->getRHSVarID();
     // TODO: your code starts from here
+    const AbstractValue value = as[rhs];
+    const AddressValue targets = as[lhs].getAddrs();
+    if (targets.size() == 1)
+        as.storeValue(lhs, value);
+    else
+        for (auto target : targets)
+            if (!AbstractState::isNullMem(target))
+                as.load(target).join_with(value);
 }
 
 
@@ -47,6 +56,7 @@ void AbstractExecution::updateStateOnLoad(const LoadStmt *load)
     auto lhs = load->getLHSVarID();
     auto rhs = load->getRHSVarID();
     // TODO: your code starts from here
+    as[lhs] = as.loadValue(rhs);
 }
 
 
@@ -56,6 +66,11 @@ void AbstractExecution::updateStateOnGep(const GepStmt *gep)
     u32_t rhs = gep->getRHSVarID();
     u32_t lhs = gep->getLHSVarID();
     // TODO: your code starts from here
+    const IntervalValue offset = as.getElementIndex(gep);
+    if (offset.isBottom())
+        as[lhs] = AddressValue();
+    else
+        as[lhs] = as.getGepObjAddrs(rhs, offset);
 }
 
 
@@ -66,6 +81,30 @@ void AbstractExecution::updateStateOnPhi(const PhiStmt *phi)
     u32_t res = phi->getResID();
     auto rhs = AbstractValue();
     // TODO: your code starts from here
+    for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
+    {
+        const ICFGNode* pred = phi->getOpICFGNode(i);
+        auto state = postAbsTrace.find(pred);
+        if (state == postAbsTrace.end())
+            continue;
+
+        AbstractState incoming = state->second;
+        bool feasible = true;
+        for (const ICFGEdge* edge : pred->getOutEdges())
+        {
+            const auto* intra = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+            if (intra && (edge->getDstNode() == icfgNode ||
+                          (icfgNode->getBB() && edge->getDstNode()->getBB() == icfgNode->getBB())))
+            {
+                if (intra->getCondition())
+                    feasible = isBranchFeasible(intra, incoming);
+                break;
+            }
+        }
+        if (feasible)
+            rhs.join_with(incoming[phi->getOpVarID(i)]);
+    }
+    as[res] = rhs;
 }
 
 
@@ -87,22 +126,27 @@ void AbstractExecution::updateStateOnBinary(const BinaryOPStmt *binary)
     if (opCode == BinaryOPStmt::Add || opCode == BinaryOPStmt::FAdd)
     {
         // TODO: handle add
+        resVal = lhs + rhs;
     }
     else if (opCode == BinaryOPStmt::Sub || opCode == BinaryOPStmt::FSub)
     {
         // TODO: handle subtraction
+        resVal = lhs - rhs;
     }
     else if (opCode == BinaryOPStmt::Mul || opCode == BinaryOPStmt::FMul)
     {
         // TODO: handle multiplication
+        resVal = lhs * rhs;
     }
     else if (opCode == BinaryOPStmt::SDiv || opCode == BinaryOPStmt::FDiv || opCode == BinaryOPStmt::UDiv)
     {
         // TODO: handle division
+        resVal = lhs / rhs;
     }
     else if (opCode == BinaryOPStmt::SRem || opCode == BinaryOPStmt::FRem || opCode == BinaryOPStmt::URem)
     {
         // TODO: handle remainder
+        resVal = lhs % rhs;
     }
     else if (opCode == BinaryOPStmt::Xor)
     {
@@ -137,6 +181,36 @@ void AbstractExecution::handleCycleWTO(const ICFGCycleWTO *cycle)
     for (u32_t cur_iter = 0;; cur_iter++)
     {
         // TODO: your code start from here
+        const auto previous = postAbsTrace.find(cycle_head);
+        const bool hadState = previous != postAbsTrace.end();
+        const AbstractState oldState = hadState ? previous->second : AbstractState();
+        handleSingletonWTO(cycle->head());
+        auto current = postAbsTrace.find(cycle_head);
+        if (current == postAbsTrace.end())
+            return;
+
+        if (hadState && cur_iter >= Options::WidenDelay())
+        {
+            AbstractState seed = oldState;
+            if (increasing)
+            {
+                seed.joinWith(current->second);
+                AbstractState widened = oldState;
+                widened = widened.widening(seed);
+                seed.joinWith(widened);
+                current->second = seed;
+            }
+            else
+                current->second = seed.narrowing(current->second);
+
+            if (current->second == oldState)
+            {
+                if (!increasing)
+                    break;
+                increasing = false;
+            }
+        }
+        handleWTOComponents(cycle->getWTOComponents());
     }
 }
 
